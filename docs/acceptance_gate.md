@@ -129,13 +129,14 @@ An `/accept fail` is applied only when its comment timestamp is **later than** t
 
 ## Promote PR (CI tool — agent-triggered only)
 
-- Workflow template: `templates/github-workflow-promote-pr.yml` → surface `.github/workflows/promote-pr.yml`.
-- Trigger: `repository_dispatch` `feishu-inbound-promote` **only** from Promote Skill (not accept pass).
+- Workflow template: `templates/github-workflow-promote-pr.yml` → surface `.github/workflows/promote-pr.yml`. Test-gate template: `templates/github-workflow-promote-pr-test.yml` → surface `.github/workflows/promote-pr-test.yml` (must include `workflow_dispatch`).
+- Trigger: `repository_dispatch` `feishu-inbound-promote` from Promote Skill (not accept pass) creates the PR; `push` to the production target runs stale-base reconcile only (does not create PRs).
 - Uses `GITHUB_TOKEN` (bot author) + `create_promote_pr.sh --only-issue {N}`.
 - Per-issue branch: `promote/issue-{N}/{surface}` → `production` or `main`.
 - **SHA window**: workflow resolves `before` as `git merge-base(origin/{target}, head_sha)` (not `head_sha^`), so multi-PR issues collect all commits on the integration branch since the production fork point; `--only-issue` filters across that full range.
 - **Scoped apply**: `--only-issue` uses net-state checkout (`git checkout head_sha -- <paths>`) instead of per-commit cherry-pick, avoiding conflicts from dev-only intermediate commits.
 - **Fail-fast**: if promote creation fails, workflow comments on the issue with the run URL and manual recovery steps.
+- **Stale-base reconcile**: on `push` to the production target, open `promote/issue-*` PRs whose head does not contain production are `update-branch`ed, re-inherit `dev` deployment, and re-dispatch `promote-tests`; audit comment records old head → new head, deployment id, and tests run. Merge conflicts comment and skip (no force). Missing or failed `promote-tests` on the current head are re-dispatched (covers `failure + 0 jobs` startup misses).
 
 ```yaml
 pipeline_f:

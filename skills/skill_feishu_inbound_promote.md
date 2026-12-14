@@ -13,6 +13,10 @@ Runs **after Acceptance pass** (`dev-accepted`). Agent (or `feishu-inbound promo
 
 **Breaking change (v0.1.32+)**: `accept pass` no longer auto-dispatches promote PR. It posts `## Promote — Handoff` and queues this skill.
 
+## Pre-check (before any CLI)
+
+Scan issue comments for a `## Promote Plan` block. If present, **do NOT run the standard CLI dispatch** — execute per the plan's self-describing YAML (`status`/`file_set`/`carry_files`/`net_state_ref`); confirmation signals (`/promote-plan confirm|fail`) are only valid from the issue requester (GitHub 负责人). Root cause and engine-level fix tracked in asp-backend #464. Protocol: rootgrove `workflow_feishu_inbound_promote.md` (Promote Plan 挡板).
+
 ## When to use
 
 - Issue has `dev-accepted` + `## Promote — Handoff` + `## Dev Acceptance — Recorded`
@@ -47,7 +51,7 @@ feishu-inbound promote --config <instance.yaml> --scan-only   # lead_tick
 ## Related
 
 - [acceptance_gate.md](../docs/acceptance_gate.md)
-- - [workflows/promote.md](../docs/workflows/promote.md)
+- rootgrove: `workflow_feishu_inbound_promote.md`, `workflow_scoped_promote_pr.md`
 - Mechanical PR creation: `templates/github-workflow-promote-pr.yml`, `tools/cicd/create_promote_pr.sh`
 
 ## Recovery (legacy issues)

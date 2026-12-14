@@ -38,6 +38,38 @@
 
 **落档**：asp-infra `docs/feishu_inbound_instance_runtime_layout.md`；rootgrove 本地副本 `docs/tasks/asp/20260617_feishu_inbound_instance_runtime_layout.md`（`docs/` gitignored）
 
+## Amendment 2026-09-21 — Pipeline D/E in-progress lock recovery (#132)
+
+**Why label + local heartbeat, not PID-only / Redis / skip-without-release**：`execution-in-progress` / `review-in-progress` 是 GitHub label 互斥锁，契约层无 TTL。D 原先只在执行进程 `finally` 里 `_release_lock`；SIGKILL / 断电 / 解释器崩溃后 label 孤儿，`needs_execution` 无条件 `skip_locked`，issue 停到人工 `--remove-label`（#128 + asp-backend#500）。E 已有锁龄强制释放（timeline `labeled` + `PIPELINE_E_LOCK_STALE_SECONDS` 默认 9000s）；D 对齐该层并加心跳否决，避免长跑误释放复刻 2026-08-22 #121 双实现事故。
+
+**裁决**：
+
+| 锁 | 恢复语义 | 本单是否改 |
+|----|----------|------------|
+| Pipeline E `review-in-progress` | 锁龄 > 阈值即强制释放（既有，不重构） | 否 |
+| Pipeline D `execution-in-progress` | 锁龄 TTL **且** 心跳非新鲜才释放；心跳新鲜一票否决 | 是 |
+| Pipeline C 本地 run lock | PID 存活 + `stale_after_sec`（文件锁，非 GitHub label） | 否 |
+
+D 判定规则（fail-closed，双条件）：
+
+1. **心跳新鲜 → 一律不释放**（即使 label 锁龄已超阈）。心跳写在 instance `state_dir/execution_heartbeat/{owner}__{repo}__{N}.json`（pid / host / updated_at；checkpoint 不落 surface repo）。阶段边界刷新：获锁 / worktree 就绪 / agent 启动前 / agent 返回后 / PR 创建后。
+2. **心跳缺失或陈旧**（含升级前遗留孤儿锁、SIGKILL 后冻结的心跳文件）→ 退回纯锁龄 TTL。缺失 ≠ 死亡：必须同时 `lock_age > PIPELINE_D_LOCK_STALE_SECONDS` 才允许释放，堵住「刚升级、心跳尚未写过就被回收」窗口。
+3. **锁龄未知**（timeline API 失败）→ 不释放。
+4. PID 只作心跳文件内辅助记录，**不作判活依据**（手动 CLI 跨进程 / 跨机不可靠）。
+5. 每次强制释放发 `## Execution Lock Recovery` 审计评论（锁龄、心跳状态、判定依据、释放时间）。**释放结果必须可观测**：`--remove-label` 失败或重读后 label 仍在，则 fail-closed 返回 False、**不发**「已释放」审计评论（避免虚假审计与每 tick 评论刷屏）。
+6. 阈值默认 **9000s**（≥ E 现行量级），`pipeline_d.lock_stale_seconds` 或 env `PIPELINE_D_LOCK_STALE_SECONDS` 可配；env 覆盖 config。
+7. 锁龄取 timeline 跨页最后一次 `labeled`：`gh api --paginate --jq` 对每页独立过滤，多页输出多行（含 `null`）；实现必须合并后取最后非 null 时间戳，禁止把整段 stdout 当单值解析（繁忙 issue 会静默变成锁龄 unknown → 永不恢复）。
+8. 心跳 `updated_at` 无时区或损坏时归入可解析 UTC / missing，**不得**让 aware-naive 相减炸掉 tick 主循环。
+
+**被否**：
+
+- **纯 PID `os.kill(pid, 0)`**：跨进程 / 跨机持有者（launchd tick vs 手动 CLI）假死或假活。
+- **外部锁服务（Redis 等）**：违反 instance = 文件配置 + 本机 launchd；把单机流水线升级成分布式基础设施。
+- **只改 `needs_execution` 跳过条件、不自动释放**：停摆变成静默不执行，孤儿锁仍在，更糟。
+- **改 E 的 `_auto_release_stale_lock`**：本单只对齐 D，不重构 E。
+
+`--force` 手动通道语义不变：仍走 acquire；新鲜心跳继续否决，避免人为制造双 executor。
+
 ## 1. 决策摘要
 
 | 决策点 | 结论 | 备选与否决理由 |

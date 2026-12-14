@@ -19,7 +19,7 @@ Gate script: `./scripts/release_engine.sh` (from this repo).
 3. Update `docs/CHANGELOG.md`, commit to `main`.
 4. Run `./scripts/release_engine.sh --dry-run` then `./scripts/release_engine.sh`.
 
-When `main` already has a higher `pyproject` version than the latest Release, push to `main` also triggers **Auto-tag when version ahead of release**, which creates `vX.Y.Z` and lets **Publish Python Package** attach the wheel to the private Release and mirror it to the public dist (when `FEISHU_INBOUND_DIST_TOKEN` is set).
+The only release path is `release_engine.sh` (or `prepare_engine_release.py --release`): it pushes `vX.Y.Z` from a maintainer credential, then **Publish Python Package** attaches the wheel to the private Release and mirrors it to the public dist (when `FEISHU_INBOUND_DIST_TOKEN` is set). Pushing `main` alone leaves version drift until that script runs. The former `auto-tag-on-version-bump` workflow was deleted (#119 方案 A): `GITHUB_TOKEN`-pushed tags never trigger publish (GitHub anti-recursion), so that path was a standing false green.
 
 `release_engine.sh` also verifies the public dist asset and, if missing, runs `scripts/mirror_wheel_to_dist.sh`.
 

@@ -2,17 +2,25 @@
 # Copy to each ASP surface repo: .github/workflows/promote-pr.yml
 # Disable the push-to-dev create-promote-pr job once this workflow is deployed.
 #
-# Trigger: repository_dispatch only — invoked by Promote Skill (feishu-inbound promote)
-# after agent gate validation. Acceptance pass no longer auto-dispatches this event.
+# Trigger:
+#   - repository_dispatch — invoked by Promote Skill (feishu-inbound promote)
+#     after agent gate validation. Acceptance pass no longer auto-dispatches.
+#   - push to production target — stale-base reconcile for open promote PRs (#126).
+#     Instance: keep the branch that matches branch_mapping.target (production or main).
 
 name: Feishu Inbound Promote PR
 
 on:
   repository_dispatch:
     types: [feishu-inbound-promote]
+  push:
+    branches:
+      - production
+      - main
 
 jobs:
   create-promote-pr:
+    if: github.event_name == 'repository_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -57,6 +65,7 @@ jobs:
           echo "head=${HEAD_SHA_RESOLVED}" >> "$GITHUB_OUTPUT"
 
       - name: Create scoped promote PR
+        id: pr
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -84,6 +93,71 @@ jobs:
             --run-url "$RUN_URL" \
             --github-output "$GITHUB_OUTPUT"
 
+      # Promote heads are net-state checkouts (new SHAs) that never receive a
+      # deployment event; inherit dev validation so required-deployment rulesets
+      # don't structurally block merges (asp-backend #455). Silently skips when
+      # the create script's --github-output lacks pr_number (older scripts).
+      - name: Inherit dev deployment status onto PR head
+        if: steps.pr.outputs.pr_number != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          ISSUE: ${{ steps.pr.outputs.issue_number || github.event.client_payload.issue_number }}
+          SOURCE_DEV_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid)
+          echo "PR #${PR_NUMBER} head SHA: ${HEAD_SHA}"
+          echo "Source dev SHA: ${SOURCE_DEV_SHA}"
+          echo "Issue: #${ISSUE}"
+
+          if [ -z "$HEAD_SHA" ]; then
+            echo "Failed to resolve PR head SHA" >&2
+            exit 1
+          fi
+
+          DEPLOYMENT_ID=$(gh api --method POST "/repos/${GITHUB_REPOSITORY}/deployments" \
+            --input - --jq '.id' <<EOF
+          {
+            "ref": "${HEAD_SHA}",
+            "environment": "dev",
+            "auto_merge": false,
+            "required_contexts": [],
+            "description": "inherited from dev@${SOURCE_DEV_SHA}, issue #${ISSUE}",
+            "payload": {
+              "issue_number": "${ISSUE}",
+              "source_dev_sha": "${SOURCE_DEV_SHA}"
+            }
+          }
+          EOF
+          )
+          echo "Created deployment id=${DEPLOYMENT_ID} environment=dev ref=${HEAD_SHA}"
+
+          gh api --method POST "/repos/${GITHUB_REPOSITORY}/deployments/${DEPLOYMENT_ID}/statuses" \
+            --input - <<EOF
+          {
+            "state": "success",
+            "environment": "dev",
+            "description": "inherited from dev@${SOURCE_DEV_SHA}, issue #${ISSUE}"
+          }
+          EOF
+          echo "Recorded success status on deployment id=${DEPLOYMENT_ID}"
+
+          gh pr comment "$PR_NUMBER" --body "$(cat <<COMMENT
+          ## Dev deployment inherited
+
+          Production ruleset requires a successful \`dev\` deployment on this PR head. This promote PR is a scoped net-state snapshot of already-verified integration content; the deployment record associates that validation with the new head SHA.
+
+          - **PR head**: \`${HEAD_SHA}\`
+          - **Inherited from**: \`dev@${SOURCE_DEV_SHA}\`
+          - **Issue**: #${ISSUE}
+          - **Deployment id**: \`${DEPLOYMENT_ID}\`
+
+          This does not trigger a new deploy.
+          COMMENT
+          )"
+          echo "Posted inheritance audit comment on PR #${PR_NUMBER}"
+
       - name: Comment on issue when promote fails
         if: failure()
         env:
@@ -98,15 +172,248 @@ jobs:
             exit 0
           fi
           gh issue comment "${ISSUE}" --body "$(cat <<EOF
-## Promote PR failed
+          ## Promote PR failed
 
-Scoped promote PR creation failed for issue #${ISSUE} (surface: \`${SURFACE}\`).
+          Scoped promote PR creation failed for issue #${ISSUE} (surface: \`${SURFACE}\`).
 
-**Workflow run**: ${RUN_URL}
+          **Workflow run**: ${RUN_URL}
 
-### Recovery
-1. Inspect the workflow log for checkout conflicts or missing commits.
-2. Manually create \`promote/issue-${ISSUE}/${SURFACE}\` from \`${PRODUCTION_BRANCH}\` with the issue's dev net-state at the integration merge SHA.
-3. Register a \`dev\` deployment success for the integration merge SHA if branch protection requires it.
-EOF
-)"
+          ### Recovery
+          1. Inspect the workflow log for checkout conflicts or missing commits.
+          2. Manually create \`promote/issue-${ISSUE}/${SURFACE}\` from \`${PRODUCTION_BRANCH}\` with the issue's dev net-state at the integration merge SHA.
+          3. Register a \`dev\` deployment success for the integration merge SHA if branch protection requires it.
+          EOF
+          )"
+
+  discover-open-promote-prs:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      contents: read
+    outputs:
+      prs: ${{ steps.list.outputs.prs }}
+      has_prs: ${{ steps.list.outputs.has_prs }}
+    steps:
+      - name: List open promote/issue-* PRs targeting this branch
+        id: list
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRODUCTION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PRS=$(gh pr list --base "$PRODUCTION" --state open \
+            --json number,headRefOid,headRefName \
+            --jq '[.[] | select(.headRefName | startswith("promote/issue-"))]')
+          PRS=$(jq -c . <<< "$PRS")
+          {
+            echo "prs<<EOF"
+            echo "$PRS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$(jq 'length' <<< "$PRS")" -gt 0 ]; then
+            echo "has_prs=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_prs=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Open promote PRs targeting ${PRODUCTION}: $PRS"
+
+  reconcile-promote-pr:
+    needs: discover-open-promote-prs
+    if: github.event_name == 'push' && needs.discover-open-promote-prs.outputs.has_prs == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      deployments: write
+      pull-requests: write
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.discover-open-promote-prs.outputs.prs) }}
+    concurrency:
+      group: reconcile-promote-${{ matrix.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reconcile stale base, inherit deployment, ensure promote-tests
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ matrix.number }}
+          HEAD_REF: ${{ matrix.headRefName }}
+          OLD_HEAD: ${{ matrix.headRefOid }}
+          PRODUCTION: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          ISSUE=$(printf '%s' "$HEAD_REF" | sed -n 's|^promote/issue-\([0-9][0-9]*\)/.*|\1|p')
+          ISSUE="${ISSUE:-}"
+
+          git fetch origin "$PRODUCTION" "$HEAD_REF"
+          HEAD_SHA=$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid)
+          if [ -z "$HEAD_SHA" ]; then
+            echo "::error::Failed to resolve PR #${PR_NUMBER} head SHA" >&2
+            exit 1
+          fi
+          echo "PR #${PR_NUMBER} ref=${HEAD_REF} head=${HEAD_SHA} production=${PRODUCTION}"
+
+          STALE=false
+          if git merge-base --is-ancestor "origin/${PRODUCTION}" "$HEAD_SHA"; then
+            echo "origin/${PRODUCTION} is already an ancestor of ${HEAD_SHA} — not stale"
+          else
+            STALE=true
+            echo "stale base: origin/${PRODUCTION} is not an ancestor of ${HEAD_SHA}"
+          fi
+
+          CONFLICT=false
+          UPDATE_ERR=""
+          DEPLOYMENT_ID=""
+          NEW_HEAD="$HEAD_SHA"
+          SOURCE_DEV_SHA="$OLD_HEAD"
+
+          if [ "$STALE" = true ]; then
+            set +e
+            UPDATE_ERR=$(gh pr update-branch "$PR_NUMBER" 2>&1)
+            UPDATE_RC=$?
+            set -e
+            if [ "$UPDATE_RC" -ne 0 ]; then
+              CONFLICT=true
+              echo "::error::gh pr update-branch #${PR_NUMBER} failed (rc=${UPDATE_RC}); not force-updating"
+              echo "$UPDATE_ERR"
+              gh pr comment "$PR_NUMBER" --body "$(cat <<COMMENT
+          ## Promote reconcile blocked (merge conflict)
+
+          \`gh pr update-branch\` failed while bringing \`${PRODUCTION}\` into this PR. Not force-updating; human intervention required.
+
+          - **PR**: #${PR_NUMBER} (\`${HEAD_REF}\`)
+          - **Old head**: \`${HEAD_SHA}\`
+          - **Production**: \`${PRODUCTION}\`
+          - **Reconcile run**: ${RUN_URL}
+
+          \`\`\`
+          ${UPDATE_ERR}
+          \`\`\`
+          COMMENT
+          )"
+              echo "Posted conflict comment on PR #${PR_NUMBER}; skipping inherit for this PR"
+            else
+              echo "$UPDATE_ERR"
+              git fetch origin "$HEAD_REF"
+              NEW_HEAD=$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid)
+              echo "Updated PR #${PR_NUMBER} ${HEAD_SHA} -> ${NEW_HEAD}"
+
+              DEPLOYMENT_ID=$(gh api --method POST "/repos/${GITHUB_REPOSITORY}/deployments" \
+                --input - --jq '.id' <<EOF
+          {
+            "ref": "${NEW_HEAD}",
+            "environment": "dev",
+            "auto_merge": false,
+            "required_contexts": [],
+            "description": "inherited from dev@${SOURCE_DEV_SHA}, issue #${ISSUE} (reconcile)",
+            "payload": {
+              "issue_number": "${ISSUE}",
+              "source_dev_sha": "${SOURCE_DEV_SHA}",
+              "reconcile": true
+            }
+          }
+          EOF
+              )
+              echo "Created deployment id=${DEPLOYMENT_ID} environment=dev ref=${NEW_HEAD}"
+
+              gh api --method POST "/repos/${GITHUB_REPOSITORY}/deployments/${DEPLOYMENT_ID}/statuses" \
+                --input - --jq '.id' >/dev/null <<EOF
+          {
+            "state": "success",
+            "environment": "dev",
+            "description": "inherited from dev@${SOURCE_DEV_SHA}, issue #${ISSUE} (reconcile)"
+          }
+          EOF
+              echo "Recorded success status on deployment id=${DEPLOYMENT_ID}"
+            fi
+          fi
+
+          HEAD_SHA=$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid)
+
+          TESTS_URL=""
+          DISPATCHED=false
+          DISPATCH_FAILED=false
+          if [ "$CONFLICT" != true ]; then
+            CHECKS=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs?per_page=100" \
+              --jq '[.check_runs[] | select(.name == "promote-tests")]')
+            NEED_TESTS=false
+            if [ "$(jq 'length' <<< "$CHECKS")" -eq 0 ]; then
+              NEED_TESTS=true
+              echo "promote-tests check run missing on ${HEAD_SHA}"
+            else
+              SUCCESS=$(jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length' <<< "$CHECKS")
+              INFLIGHT=$(jq '[.[] | select(.status != "completed")] | length' <<< "$CHECKS")
+              if [ "$SUCCESS" -gt 0 ]; then
+                echo "promote-tests already success on ${HEAD_SHA}"
+              elif [ "$INFLIGHT" -gt 0 ]; then
+                echo "promote-tests already in flight on ${HEAD_SHA}; not dispatching"
+              else
+                NEED_TESTS=true
+                echo "promote-tests completed without success on ${HEAD_SHA}; re-dispatching"
+              fi
+            fi
+
+            if [ "$NEED_TESTS" = true ]; then
+              if gh workflow run promote-pr-test.yml --ref "$HEAD_REF"; then
+                DISPATCHED=true
+                for _ in $(seq 1 15); do
+                  TESTS_URL=$(gh run list --workflow=promote-pr-test.yml --branch "$HEAD_REF" --limit 10 \
+                    --json url,headSha \
+                    --jq "[.[] | select(.headSha == \"${HEAD_SHA}\")] | first | .url // empty")
+                  if [ -n "$TESTS_URL" ]; then
+                    break
+                  fi
+                  sleep 2
+                done
+                if [ -z "$TESTS_URL" ]; then
+                  TESTS_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/promote-pr-test.yml"
+                fi
+                echo "Dispatched promote-tests on ${HEAD_REF}@${HEAD_SHA}: ${TESTS_URL}"
+              else
+                DISPATCH_FAILED=true
+                echo "::error::gh workflow run promote-pr-test.yml --ref ${HEAD_REF} failed"
+              fi
+            fi
+          fi
+
+          if [ "$STALE" = true ] && [ "$CONFLICT" != true ]; then
+            gh pr comment "$PR_NUMBER" --body "$(cat <<COMMENT
+          ## Promote reconcile (stale production base)
+
+          Production advanced after this PR was opened. Inherited \`dev\` deployment on the previous head is no longer accepted by \`required_deployments\`. Reconcile updated the branch, re-recorded the deployment on the new head, and ensured \`promote-tests\`.
+
+          - **Old head**: \`${OLD_HEAD}\`
+          - **New head**: \`${NEW_HEAD}\`
+          - **Deployment id**: \`${DEPLOYMENT_ID}\`
+          - **promote-tests**: ${TESTS_URL:-not dispatched (already present or in flight)}
+          - **Reconcile run**: ${RUN_URL}
+
+          This does not trigger a new deploy.
+          COMMENT
+          )"
+            echo "Posted stale-base reconcile audit comment on PR #${PR_NUMBER}"
+          elif [ "$DISPATCHED" = true ]; then
+            gh pr comment "$PR_NUMBER" --body "$(cat <<COMMENT
+          ## Promote reconcile (ensure promote-tests)
+
+          No completed successful \`promote-tests\` check run on the current head; re-dispatched via \`workflow_dispatch\`.
+
+          - **PR head**: \`${HEAD_SHA}\`
+          - **promote-tests**: ${TESTS_URL}
+          - **Reconcile run**: ${RUN_URL}
+          COMMENT
+          )"
+            echo "Posted ensure-tests comment on PR #${PR_NUMBER}"
+          fi
+
+          if [ "$DISPATCH_FAILED" = true ]; then
+            exit 1
+          fi

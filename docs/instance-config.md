@@ -139,7 +139,13 @@ Gate: `difficulty-trivial` auto-executes; others need `approved-to-execute` labe
 ```yaml
 pipeline_e:
   auto_merge: true          # merge PR on AI pass
-  review_pool: [...]        # cross-platform reviewers
+  review_route_pool: [...]  # cross-platform reviewers
+  security_ops_review:      # optional independent Security & Ops gate (v0.1.54+)
+    mode: auto              # off (default) | auto (sensitive paths) | always
+    extra_path_patterns: [] # optional extra globs appended to defaults
+    extra_redlines: |       # optional repo-specific security/ops redlines
+      - ...
+    route_pool: []          # optional separate reviewer pool
 ```
 
 ### `pipeline_f`

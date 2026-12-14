@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.1.54
+
+- Pipeline E conditional Security & Ops Gate Reviewer (`feishu_inbound.reviewer.security_ops`): adds an optional, context-isolated adversarial review pass inside Pipeline E controlled by `pipeline_e.security_ops_review` (`mode: off|auto|always`, default `off` for backwards compatibility). In `auto` mode it triggers only when the PR diff touches sensitive paths (deploy/scripts/CI/systemd/secrets/auth/migrations/config/AGENTS); in `always` mode it runs on every PR for high-sensitivity repos. Injects `prompts.domain_context` into both the code gate and Security & Ops gate prompts alongside `extra_redlines`, evaluates 5 operational/security dimensions (deploy ordering & rollback idempotency, credentials/sensitive data boundaries, permissions/destructive/cost guards, instance redlines, failure observability), combines verdicts fail-closed (any `changes` rejects; any `unknown` holds without auto-pass/auto-merge), and appends an independent `## 安全与部署独立审查（Security & Ops Gate）` section to the PR comment.
+
+---
+
+## v0.1.53
+
+- Pipeline C intent boundary fix (#144): internal difficulty routing profiles such as `architecture_decision` remain prompt/model-selection metadata and are no longer passed to AgentClient as business intents. The default AgentClient intent is now the stable `feishu_inbound_analysis`, while an explicit instance `pipeline_c.agent_intent` override remains supported.
+
+---
+
+## v0.1.52
+
+- Pipeline F prod handback idempotency fix (#129): after an `/accept fail` revision round, issues no longer receive a duplicate prod handback comment and Feishu DM on every scan. Round-2 prod handback now emits exactly once, correctly tagged `revision-round: 2`, and repeat scans stay silent — including when only the acceptance-owner repair path re-runs.
+
+---
+
 ## v0.1.51
 
 - prod-ship confirmation hardening (#116 bot follow-up, PR #121): explicit `timeout_sec=0` is preserved end-to-end (`dict.get` default instead of `or` at both settings and runbook call sites); the "latest" `prod-ship-confirmed` label event is chosen by parsed timestamp instead of lexicographic string order (mixed `Z`/offset formats no longer flip stale decisions; fully unparseable events fail closed as BLOCKED); REST-shaped comment `user.login` is extracted properly instead of `str(dict)`.

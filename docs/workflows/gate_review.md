@@ -31,6 +31,8 @@ D 已实现并开了 PR，尚未合 dev。E 用**与 D 不同的 Agent 平台**�
 
 **App 版本（blocking，v0.1.15+）**：Analysis 或推荐方案涉及 App 构建/安装包交付，但 PR 未按 surface 约定 bump 版本号（如 Android `versionCode`/`versionName`）→ **打回**。
 
+**安全与运维独立对抗审查（blocking，v0.1.54+，可选）**：通过 `pipeline_e.security_ops_review` 配置（`mode: off|auto|always`，默认 `off`）。`auto` 在 PR diff 命中敏感路径（部署脚本、CI、systemd、凭证/鉴权、迁移、配置等）时触发，`always` 供高敏感仓全开。审查员在隔离上下文中注入 `prompts.domain_context` 与 `extra_redlines`，按 5 项对抗维度审查部署顺序/回滚幂等、敏感数据、权限/费用、实例红线与失败可观测性；与代码审查按 fail-closed 合并（任一打回即退回 D，任一失败/未知则不自动通过或合并）。
+
 此阶段 assignee 仍为流水线执行人；**不** assign 飞书提需人。
 
 ### 段 2：人测 gate（F 之后）
